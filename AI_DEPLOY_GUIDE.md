@@ -25,7 +25,7 @@ AI 可以帮你写配置、装依赖、改代码，但以下 3 样属于你本�
 
 ```text
 请帮我在 Windows 上部署这个 AstrBot AI 翻唱完整整合包：
-仓库地址（或本地解压目录）：[这里填 GitHub 仓库链接，或者你下载解压后的本地路径]
+仓库地址：https://github.com/hongshegQiao/astrbot-rvc-singing-kit
 
 请先完整阅读仓库里的 README.md 和 SKILL.md，然后按以下信息帮我全自动部署并验收：
 1. 我的 AstrBot 目录在：[例如 D:\astrbot]
