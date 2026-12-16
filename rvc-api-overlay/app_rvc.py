@@ -1,0 +1,535 @@
+import re, os, sys, time
+# 绕过 Windows 系统代理对本机回环的劫持（防止开机代理未启动时 Gradio startup-events 报 WinError 10061）
+for _proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    os.environ.pop(_proxy_key, None)
+os.environ["NO_PROXY"] = "127.0.0.1,localhost,0.0.0.0,::1"
+os.environ["no_proxy"] = "127.0.0.1,localhost,0.0.0.0,::1"
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+import requests
+import json
+import torch
+import argparse
+from difflib import SequenceMatcher
+from types import SimpleNamespace
+
+from audio_source import extract_bilibili_id, fetch_song_audio
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    '--is_nohalf', action='store_true'
+)
+a = parser.parse_args()
+is_half=not a.is_nohalf
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+headers = {
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+}
+pattern = r'//www\.bilibili\.com/video[^"]*'
+models=[]
+index=[]
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+RVC_API_BASE = "http://127.0.0.1:7897"
+
+def optimize_pitch_shift(key_shift):
+    if key_shift > 6:
+        return key_shift - 12
+    elif key_shift < -6:
+        return key_shift + 12
+    else:
+        return key_shift
+
+def get_response(song_id):
+  """多源下载歌曲，返回带 .content 的对象（保持原有 audio_content = get_response(x).content 写法）。"""
+  return SimpleNamespace(content=fetch_song_audio(song_id))
+
+def cookie_to_dict(cookie_string):
+    cookie_dict = {}
+    for item in cookie_string.split(';'):
+        try:
+            key, value = item.strip().split('=', 1)
+            cookie_dict[key] = value
+        except ValueError:
+            pass
+    return cookie_dict
+    
+def change_model(model):
+  try:
+    response = requests.post(f"{RVC_API_BASE}/run/infer_change_voice", json={
+      "data": [
+        model,
+        0.33,
+        0.33,
+    ]}, timeout=10).json()
+    print(f"模型已切换为: {model}")
+    return f"✅ 成功切换到模型: {model}"
+  except Exception as e:
+    print(f"切换模型失败: {e}")
+    return f"❌ 切换模型失败: {e}"
+
+def show_model():
+  global models, index
+  try:
+    response = requests.post(f"{RVC_API_BASE}/run/infer_refresh", json={
+      "data": []
+    }, timeout=10).json()
+
+    models = response["data"][0]["choices"]
+    index = response["data"][1]["choices"]
+    print(f"已加载 {len(models)} 个模型")
+    return models
+  except Exception as e:
+    print(f"获取模型列表失败: {e}")
+    return []
+
+def find_index(model):   
+    if not index:
+        return None
+    model_name = os.path.splitext(model)[0].lower()
+    best_match = None
+    best_score = 0
+    threshold = 0.4
+    for index_path in index:
+        index_name = os.path.splitext(os.path.basename(index_path))[0].lower()
+        score = SequenceMatcher(None, model_name, index_name).ratio()
+        if score > best_score:
+            best_score = score
+            best_match = index_path
+    if best_score < threshold:
+        print(f"未找到匹配的 index（最高相似度: {best_score:.2f}）")
+        return None
+    if best_match:
+        best_match="./"+ best_match
+        print(f"找到匹配: {best_match}（相似度: {best_score:.2f}）")
+    return best_match
+    
+
+from uvr5.vr import AudioPre
+from msst_backend import MSST_SELECTION, separate_msst_audio
+weight_uvr5_root = "uvr5/uvr_model"
+
+def download_file_openxlab(url, destination):
+  if os.path.exists(destination):
+    return
+  directory = os.path.dirname(destination)
+  if directory:
+    os.makedirs(directory, exist_ok=True)
+  while True:
+    try:
+      response = requests.get(url, timeout=60)
+      if response.status_code == 200:
+        with open(destination, "wb") as file:
+          file.write(response.content)
+        return
+      print(f"下载 VR-HP5 模型失败，HTTP {response.status_code}")
+    except Exception as error:
+      print(f"下载 VR-HP5 模型失败: {error}")
+    time.sleep(5)
+
+download_file_openxlab(
+  "https://modelscope.cn/api/v1/models/CCYellowStar/5_HP-Karaoke-UVR/repo?Revision=master&FilePath=5_HP-Karaoke-UVR.pth",
+  os.path.join(weight_uvr5_root, "5_HP-Karaoke-UVR.pth"),
+)
+
+# 初始化 VR 模型
+func = AudioPre
+pre_fun_hp5 = func(
+  agg=int(10),
+  model_path=os.path.join(weight_uvr5_root, "5_HP-Karaoke-UVR.pth"),
+  device=device,
+  is_half=is_half,
+)
+
+from pydub import AudioSegment
+from pydub.utils import make_chunks
+from pydub.effects import compress_dynamic_range
+from pydub.effects import normalize
+from pedalboard import Pedalboard, Compressor, Reverb
+from scipy.signal import firwin, lfilter, iirfilter
+import os
+import numpy as np
+import librosa
+import soundfile
+import gradio as gr
+import scipy.signal
+if not hasattr(scipy.signal, 'hann'):
+    scipy.signal.hann = np.hanning
+
+def wwy_downloader(filename, uvr_choice):
+    if uvr_choice == MSST_SELECTION:
+        split_model = "MSST-BS-RoFormer"
+        print("🚀 使用 MSST BS-Roformer 模型进行分离...")
+    else:
+        split_model = "UVR-HP5"
+        print("🚀 使用 VR-HP5 模型进行分离...")
+
+    audio_content = get_response(filename).content
+    temp_prefixed_path = "rvc_" + filename.strip() + ".wav"
+    with open(temp_prefixed_path, mode="wb") as f:
+        f.write(audio_content)
+    
+    audio_orig = AudioSegment.from_file(temp_prefixed_path)
+    duration_minutes = len(audio_orig) / 60000
+    print(f"原始音频时长: {duration_minutes:.2f} 分钟")
+    if duration_minutes > 5:
+        print("⚠️ 音频超过5分钟，正在截取前5分钟...")
+        audio_orig = audio_orig[:300000]
+    
+    uvr_input_path = filename.strip() + ".wav"
+    audio_orig.export(uvr_input_path, format="wav")
+    
+    if os.path.isfile(temp_prefixed_path):
+        os.remove(temp_prefixed_path)
+
+    output_dir = f"./output/{split_model}/{filename}/"
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # ========== 执行分离 ==========
+    if uvr_choice == MSST_SELECTION:
+        vocal_path, inst_path = separate_msst_audio(
+            uvr_input_path,
+            output_dir,
+            model_selection=uvr_choice,
+        )
+    else:
+        # VR 模型分离
+        pre_fun_hp5._path_audio_(uvr_input_path, output_dir, output_dir, "wav")
+        vocal_path = f"{output_dir}/vocal_{filename}.wav_10.wav"
+        inst_path = f"{output_dir}/instrument_{filename}.wav_10.wav"
+    # ==============================
+    
+    if os.path.isfile(uvr_input_path):
+        os.remove(uvr_input_path)
+
+    return vocal_path, inst_path
+
+
+
+def _active_rms(audio: np.ndarray, floor_db: float = -45.0) -> float:
+    """Measure RMS over active (non-silent) frames so silence does not skew loudness matching."""
+    mono = np.mean(audio, axis=0) if audio.ndim == 2 else audio
+    if mono.size == 0:
+        return 0.0
+    frame = 2048
+    n_frames = mono.size // frame
+    if n_frames <= 0:
+        return float(np.sqrt(np.mean(mono ** 2)))
+    frames = mono[: n_frames * frame].reshape(n_frames, frame)
+    rms_per_frame = np.sqrt(np.mean(frames ** 2, axis=1))
+    threshold = 10.0 ** (floor_db / 20.0)
+    active = rms_per_frame[rms_per_frame > threshold]
+    if active.size == 0:
+        return float(np.sqrt(np.mean(mono ** 2)))
+    return float(np.sqrt(np.mean(active ** 2)))
+
+
+def convert(song_name_src, key_shift, vocal_vol, inst_vol, model_dropdown, reverb_intensity=2.0, delay_intensity=0.0, uvr_choice=MSST_SELECTION, index_rate=0.30):
+  
+  # 映射选择到内部标识（默认优先 MSST BS-RoFormer）
+  if uvr_choice in (None, "", MSST_SELECTION) or "msst" in str(uvr_choice).lower() or "roformer" in str(uvr_choice).lower():
+      current_uvr_mode = MSST_SELECTION
+      split_model_dir = "MSST-BS-RoFormer"
+  else:
+      current_uvr_mode = "VR-HP5"
+      split_model_dir = "UVR-HP5"
+
+  try:
+      reverb_intensity = float(2.0 if reverb_intensity is None else reverb_intensity)
+  except (TypeError, ValueError):
+      reverb_intensity = 2.0
+  try:
+      delay_intensity = float(0.0 if delay_intensity is None else delay_intensity)
+  except (TypeError, ValueError):
+      delay_intensity = 0.0
+  try:
+      eff_index_rate = max(0.0, min(1.0, float(0.30 if index_rate is None else index_rate)))
+  except (TypeError, ValueError):
+      eff_index_rate = 0.30
+  try:
+      vocal_vol = float(0.0 if vocal_vol is None else vocal_vol)
+  except (TypeError, ValueError):
+      vocal_vol = 0.0
+  try:
+      inst_vol = float(0.0 if inst_vol is None else inst_vol)
+  except (TypeError, ValueError):
+      inst_vol = 0.0
+
+  if not song_name_src: raise gr.Error("请输入歌曲ID、网易云链接，或 B 站 BV 号 / 视频链接！")
+
+  song_name_src = song_name_src.strip()
+  if song_name_src.startswith("http"):
+    bili_id = extract_bilibili_id(song_name_src)
+    if bili_id:
+      song_name_src = bili_id
+    else:
+      try: song_name_src = song_name_src.split('id=')[1].split('&')[0]
+      except IndexError: raise gr.Error("无法从链接里识别 id（支持网易云 id / 网易云链接 / B 站 BV 号或视频链接）")
+
+  print(f"处理歌曲ID: {song_name_src} | 使用分离模型: {current_uvr_mode}")
+  
+  audio_rvc_path = os.path.join(SCRIPT_DIR, "audio_rvc.wav")
+  
+  # === 智能判断缓存路径 ===
+  if current_uvr_mode == MSST_SELECTION:
+      expected_vocal_path = f"./output/{split_model_dir}/{song_name_src}/{song_name_src}_vocals.wav"
+      expected_inst_path = f"./output/{split_model_dir}/{song_name_src}/{song_name_src}_other.wav"
+  else:
+      expected_vocal_path = f"./output/{split_model_dir}/{song_name_src}/vocal_{song_name_src}.wav_10.wav"
+      expected_inst_path = f"./output/{split_model_dir}/{song_name_src}/instrument_{song_name_src}.wav_10.wav"
+
+  if os.path.isfile(expected_vocal_path) and os.path.isfile(expected_inst_path):
+    print(f"✅ 歌曲已缓存 ({current_uvr_mode})，跳过下载")
+    vocal_path = expected_vocal_path
+    inst_path = expected_inst_path
+    audio, sr = librosa.load(vocal_path, sr=44100, mono=True)
+    soundfile.write(audio_rvc_path, audio, sr)
+  else:
+    print("📥 未找到缓存，开始下载和分离")
+    vocal_path, inst_path = wwy_downloader(song_name_src, current_uvr_mode)
+    audio_rvc, sr_src = librosa.load(vocal_path, sr=44100, mono=True)
+    soundfile.write(audio_rvc_path, audio_rvc, sr_src)
+
+  print(f"🎤 RVC 推理中... (key_shift={key_shift:+d}, index_rate={eff_index_rate:.2f})")
+  switch_model(model_dropdown)
+  response = requests.post(f"{RVC_API_BASE}/run/infer_convert", json={
+    "data": [
+      0,
+      audio_rvc_path,
+      key_shift,
+      None,
+      "rmvpe",
+      "",
+      find_index(model_dropdown),
+      eff_index_rate,
+      3,
+      0,
+      0.25,
+      0.33,
+  ]}).json()
+
+  data = response["data"][1]["name"]
+
+  if data:
+    print("🎛️ 开始处理音频")
+    os.makedirs("./temp", exist_ok=True)
+
+    audio_data, sr = librosa.load(data, sr=None, mono=False)
+
+    if audio_data.ndim == 1:
+        audio_data = audio_data.reshape(1, -1)
+
+    from pedalboard import Pedalboard, Compressor, Reverb, HighpassFilter, PeakFilter, LowpassFilter, PitchShift, Delay, Limiter
+
+    effects = [
+        HighpassFilter(cutoff_frequency_hz=80),
+        PeakFilter(cutoff_frequency_hz=200, gain_db=1.0, q=0.7),
+        PeakFilter(cutoff_frequency_hz=3000, gain_db=1.5, q=1.0),
+        PeakFilter(cutoff_frequency_hz=7000, gain_db=-2.5, q=2.0),
+        LowpassFilter(cutoff_frequency_hz=16000),
+        Compressor(
+            threshold_db=-18.0,
+            ratio=3.0,
+            attack_ms=8.0,
+            release_ms=150.0
+        ),
+    ]
+    
+    if delay_intensity > 0:
+        print("🎤 启用回声效果...")
+        try:
+            y_inst_bpm, sr_inst_bpm = librosa.load(inst_path, sr=None, mono=True)
+            tempo, _ = librosa.beat.beat_track(y=y_inst_bpm, sr=sr_inst_bpm)
+            actual_tempo = tempo[0] if isinstance(tempo, np.ndarray) else tempo
+
+            if actual_tempo > 0:
+                delay_seconds_val = (60.0 / actual_tempo) * 0.5 
+            else:
+                delay_seconds_val = 0.5
+        except Exception:
+            delay_seconds_val = 0.5
+            
+        delay_mix_val = (delay_intensity / 10.0) * 0.35
+        effects.append(Delay(delay_seconds=delay_seconds_val, feedback=0.25, mix=delay_mix_val))
+
+    if reverb_intensity > 0:
+        room_size_map = (0.15, 0.40, 0.90)
+        wet_level_map = (0.08, 0.24, 0.42)
+        if reverb_intensity <= 4:
+            percent = reverb_intensity / 4.0
+            room_size_val = room_size_map[0] + (room_size_map[1] - room_size_map[0]) * percent
+            wet_level_val = wet_level_map[0] + (wet_level_map[1] - wet_level_map[0]) * percent
+        else:
+            percent = min(1.0, (reverb_intensity - 4) / 6.0)
+            room_size_val = room_size_map[1] + (room_size_map[2] - room_size_map[1]) * percent
+            wet_level_val = wet_level_map[1] + (wet_level_map[2] - wet_level_map[1]) * percent
+        dry_level_val = 1.0 - wet_level_val
+        print(f"🎤 混响设置: 强度 {reverb_intensity}/10 => 房间大小={room_size_val:.2f}, 湿润度={wet_level_val:.2f}")
+        effects.append(Reverb(room_size=room_size_val, damping=0.45, wet_level=wet_level_val, dry_level=dry_level_val, width=0.8))
+    else:
+        print("🎤 混响设置: 干声（已关闭）")
+    
+    board = Pedalboard(effects)
+    processed = board(audio_data.astype(np.float32), sr)
+    if processed.ndim == 1:
+        processed = processed.reshape(1, -1)
+
+    print("🎵 准备伴奏...")
+    y_inst, sr_inst = librosa.load(inst_path, sr=None, mono=False)
+    if y_inst.ndim == 1:
+        y_inst = np.stack([y_inst, y_inst], axis=0)
+    elif y_inst.shape[0] > 2:
+        y_inst = y_inst[:2]
+    y_inst = y_inst.astype(np.float32)
+
+    adj_key_shift = optimize_pitch_shift(key_shift)
+    if adj_key_shift != 0 and abs(adj_key_shift) != 12:
+        print(f"🎹 正在将立体声伴奏音高调整 {adj_key_shift:+d} 半音...")
+        try:
+            pitch_board = Pedalboard([PitchShift(semitones=adj_key_shift)])
+            y_inst = pitch_board(y_inst, sr_inst)
+        except Exception as e:
+            print(f"⚠️ 伴奏调整失败: {e}")
+
+    # 将人声重采样到伴奏采样率并转立体声，在浮点域做响度对齐与无削波混音
+    if sr != sr_inst:
+        processed = librosa.resample(processed, orig_sr=sr, target_sr=sr_inst, axis=-1)
+    if processed.shape[0] == 1:
+        processed = np.vstack([processed, processed])
+    elif processed.shape[0] > 2:
+        processed = processed[:2]
+
+    voc_rms = _active_rms(processed)
+    inst_rms = _active_rms(y_inst)
+    if voc_rms > 1e-4 and inst_rms > 1e-4:
+        target_voc_rms = inst_rms * (10.0 ** (1.0 / 20.0))
+        auto_gain_db = float(np.clip(20.0 * np.log10(target_voc_rms / voc_rms), -12.0, 12.0))
+        processed = processed * (10.0 ** (auto_gain_db / 20.0))
+        print(f"🎚️ 人声响度对齐: {auto_gain_db:+.1f} dB (用户微调: vocal={vocal_vol:+.1f} dB, inst={inst_vol:+.1f} dB)")
+    voc_peak = float(np.max(np.abs(processed)))
+    if voc_peak > 0.89:
+        processed = processed * (0.89 / voc_peak)
+
+    # 先对齐响度，再应用用户设置的人声/伴奏音量（修复原先 normalize 覆盖 vocal_vol 的问题）
+    processed = processed * (10.0 ** (vocal_vol / 20.0))
+    y_inst = y_inst * (10.0 ** (inst_vol / 20.0))
+
+    max_len = max(processed.shape[1], y_inst.shape[1])
+    if processed.shape[1] < max_len:
+        processed = np.pad(processed, ((0, 0), (0, max_len - processed.shape[1])))
+    if y_inst.shape[1] < max_len:
+        y_inst = np.pad(y_inst, ((0, 0), (0, max_len - y_inst.shape[1])))
+
+    combined = processed + y_inst
+    master_limiter = Pedalboard([Limiter(threshold_db=-1.0, release_ms=100.0)])
+    combined = master_limiter(combined.astype(np.float32), sr_inst)
+    combined = np.clip(combined, -0.99, 0.99)
+    combined_int16 = np.round(combined.T * 32767.0).astype(np.int16)
+    combined_audio = AudioSegment(
+        combined_int16.tobytes(),
+        frame_rate=sr_inst,
+        sample_width=2,
+        channels=2,
+    )
+
+    print("💾 导出最终文件...")
+    output_path = f"temp/{sanitize_filename(song_name_src)}-RVC-AI翻唱.mp3"
+    combined_audio.export(output_path, format="MP3", bitrate="192k")
+    
+    if os.path.isfile(data):
+      os.remove(data)
+    
+    print(f"✅ 已导出: {output_path}")
+    return output_path
+
+def sanitize_filename(filename):
+    return re.sub(r'[\\/:*?"<>|]', '', filename)
+
+def refresh_models():
+    models_list = show_model()
+    if models_list:
+        return gr.Dropdown(choices=models_list, value=models_list[0] if models_list else None)
+    else:
+        return gr.Dropdown(choices=["无可用模型"], value="无可用模型")
+
+def switch_model(model_name):
+    if not model_name or model_name == "无可用模型":
+        return "❌ 请先选择一个有效的模型"
+    return change_model(model_name)
+    
+app = gr.Blocks()
+
+with app:
+  gr.Markdown("# <center>RVC一键翻唱、重磅更新！</center>")
+  gr.Markdown("## 自动分离人声翻唱并合并，自动混音！</center>")
+  
+  with gr.Row():
+    with gr.Column():
+      with gr.Row():
+        model_dropdown = gr.Dropdown(label="选择AI模型", choices=[], value=None, info="请先点击刷新加载模型列表")
+        refresh_btn = gr.Button("🔄 刷新", size="sm")
+        switch_btn = gr.Button("✨ 切换模型", size="sm", variant="primary")
+      with gr.Row(visible=False):
+          models_json = gr.JSON()
+          get_models_btn = gr.Button("获取模型列表", visible=False)
+          get_models_btn.click(show_model, outputs=models_json)
+      with gr.Row():
+        model_status = gr.Textbox(label="模型状态", value="请选择模型", interactive=False)
+      
+      with gr.Row():
+        inp1 = gr.Textbox(label="请填写网易云 id / 链接，或 B 站 BV 号 / 视频链接", placeholder="114514 或 BV1NZ4y147dQ", info="支持网易云 id、网易云链接、B 站 BV 号 / av 号 / 视频链接")
+      
+      # ========== 新增：选择分离模型 ==========
+      with gr.Row():
+          uvr_model_choice = gr.Radio(
+              label="人声分离模型 (UVR)",
+              choices=[MSST_SELECTION, "VR-HP5 (默认)"],
+              value=MSST_SELECTION,
+              info="MSST BS-RoFormer：主唱优先，分离更干净且保留和声"
+          )
+      # ======================================
+
+      with gr.Row():
+        inp5 = gr.Slider(minimum=-12, maximum=12, value=0, step=1, label="歌曲人声升降调", info="默认为0，+2为升高2个key，以此类推")
+        inp6 = gr.Slider(minimum=-6, maximum=6, value=0, step=0.5, label="调节人声音量 (dB)", info="默认为0，正值加大、负值减小")
+        inp7 = gr.Slider(minimum=-6, maximum=6, value=0, step=0.5, label="调节伴奏音量 (dB)", info="默认为0，正值加大、负值减小")
+      with gr.Row():
+        inp_reverb = gr.Slider(minimum=0, maximum=10, value=2, step=0.5, label="混响强度", info="0为纯干声，2为推荐默认值，10为宏大混响")
+        inp_delay = gr.Slider(minimum=0, maximum=10, value=0, step=0.5, label="回声(延迟)效果", info="0为关闭，数值越大回声越明显")
+        inp_index_rate = gr.Slider(minimum=0.0, maximum=1.0, value=0.30, step=0.05, label="音色索引率 (index_rate)", info="小素材模型建议 0.20~0.35，过高容易出现电音/怪声")
+      btn = gr.Button("一键开启AI翻唱之旅吧💕", variant="primary")
+    
+    with gr.Column():
+      out = gr.Audio(label="AI歌手为您倾情演唱的歌曲🎶", type="filepath", interactive=False,streaming=True,)
+
+  refresh_btn.click(refresh_models, outputs=model_dropdown,api_name=None)
+  switch_btn.click(switch_model, inputs=model_dropdown, outputs=model_status)
+  
+  # 绑定参数中加入了 uvr_model_choice 和 inp_index_rate
+  btn.click(convert, [inp1, inp5, inp6, inp7, model_dropdown, inp_reverb, inp_delay, uvr_model_choice, inp_index_rate], out, api_name="None")
+  
+  api_model_name = gr.Textbox(visible=False)
+  api_output = gr.Audio(visible=False)
+  gr.Button("API Convert", visible=False).click(
+      convert,
+      inputs=[inp1, inp5, inp6, inp7, api_model_name, inp_reverb, inp_delay, uvr_model_choice, inp_index_rate],
+      outputs=[api_output],
+      api_name="convert"
+  )
+  gr.Markdown("### <center>注意❗：请不要生成会对个人以及组织造成侵害的内容，此程序仅供科研、学习及个人娱乐使用。</center>")
+
+
+print("正在初始化并加载模型列表...")
+initial_models = show_model()
+if initial_models:
+    print(f"成功加载 {len(initial_models)} 个模型")
+else:
+    print("⚠️ 警告: 未能加载模型列表，请确保RVC服务正在运行")
+
+app.queue(max_size=40, api_open=False)
+# 11-27: share=True 会去连 gradio 公网隧道，网络受限时启动会卡住/直接失败，
+# 而且只是本机点歌在用，没必要暴露到公网。固定 7860，避免端口漂移。
+app.launch(server_name="0.0.0.0", server_port=7860, share=False, show_error=True)

@@ -1,0 +1,50 @@
+# Local environment & secrets (NEVER commit)
+config.env
+.env
+.env.*
+!.env.example
+!config.example.env
+private/
+*cookie*.txt
+*secret*
+*token*
+backend.txt
+*_config.json
+user_preferences.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Large models, weights, runtimes & audio artifacts
+*.pth
+*.ckpt
+*.index
+*.onnx
+*.safetensors
+*.bin
+*.7z
+*.zip
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.silk
+cache/
+cover_cache/
+output/
+temp/
+logs/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

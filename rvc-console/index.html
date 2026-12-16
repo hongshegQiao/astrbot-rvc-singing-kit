@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AstrBot RVC 翻唱调参台</title>
+<style>
+:root{
+  --bg:#f7f7f5; --card:#fff; --line:#e3e2dd; --text:#26251f; --muted:#6c6b64;
+  --blue:#185fa5; --blue-bg:#e6f1fb; --green:#0f6e56; --green-bg:#e1f5ee;
+  --amber:#854f0b; --amber-bg:#faeeda; --red:#a32d2d; --red-bg:#fcebeb;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+  font-size:13px;line-height:1.6}
+.wrap{max-width:920px;margin:0 auto;padding:28px 20px 60px}
+h1{font-size:19px;font-weight:500;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 20px;font-size:12px}
+.status{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:22px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:11px 13px}
+.stat .k{color:var(--muted);font-size:11px;margin-bottom:3px}
+.stat .v{font-size:13px;font-weight:500;display:flex;align-items:center;gap:7px}
+.dot{width:8px;height:8px;border-radius:50%;background:#c9c8c2;flex:none}
+.dot.on{background:var(--green)} .dot.off{background:#c9c8c2} .dot.warn{background:var(--amber)}
+.group{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin-bottom:14px}
+.group h2{font-size:14px;font-weight:500;margin:0 0 3px}
+.group .note{color:var(--muted);font-size:12px;margin:0 0 14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px 18px}
+.row{display:flex;flex-direction:column;gap:4px}
+.row label{font-size:12px;font-weight:500}
+.row .hint{color:var(--muted);font-size:11px;line-height:1.45}
+input[type=text],input[type=number],select{width:100%;padding:7px 9px;border:1px solid var(--line);
+  border-radius:7px;background:#fff;color:var(--text);font:inherit;font-size:12px;outline:none}
+input:focus,select:focus{border-color:var(--blue)}
+.check{display:flex;align-items:flex-start;gap:9px;padding:5px 0}
+.check input{margin:3px 0 0;width:15px;height:15px;flex:none;accent-color:var(--blue)}
+.check span{font-size:12px}
+.check small{display:block;color:var(--muted);font-size:11px;line-height:1.45}
+.bar{display:flex;flex-wrap:wrap;gap:9px;align-items:center;margin-top:18px}
+button,.btn{padding:8px 15px;border:1px solid var(--line);border-radius:8px;background:#fff;
+  color:var(--text);font:inherit;font-size:12px;cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,.btn:hover{border-color:var(--blue);color:var(--blue)}
+button.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+button.primary:hover{opacity:.9;color:#fff}
+button:disabled{opacity:.5;cursor:not-allowed}
+label.auto{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;margin-left:auto}
+#msg{margin-top:14px;font-size:12px;min-height:18px}
+.ok{color:var(--green)} .err{color:var(--red)} .info{color:var(--muted)}
+.tag{display:inline-block;padding:1px 7px;border-radius:5px;font-size:11px;margin-left:6px}
+.tag.g{background:var(--green-bg);color:var(--green)}
+.tag.a{background:var(--amber-bg);color:var(--amber)}
+.models{margin-top:10px;color:var(--muted);font-size:11px;word-break:break-all}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>AstrBot RVC 翻唱调参台</h1>
+  <p class="sub">只管翻唱这一块。改完点「保存并应用」会自动重载插件，即时生效，不用碰 JSON。</p>
+
+  <section class="status" id="status"></section>
+  <main id="form"></main>
+
+  <div class="bar">
+    <button class="primary" id="save">保存并应用</button>
+    <button id="reload">仅重载插件</button>
+    <button id="refresh">重新读取</button>
+    <button id="cleanup">立即清理过期语音</button>
+    <a class="btn" href="http://127.0.0.1:7860/" target="_blank" rel="noopener">打开整合包网页</a>
+    <label class="auto"><input type="checkbox" id="autoReload" checked> 保存后自动重载</label>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<script>
+const FIELDS = [
+  { group:'对接后端', note:'已接入 MSST BS-RoFormer 分离、无削波混音与自动升降调；native 模式下混响、延迟和索引率也会直接生效。', items:[
+    {k:'backend_mode', t:'select', o:['native','full'], label:'后端模式', hint:'native = 本地 N 卡整合包（已支持 MSST/混响/索引率）；full = AMD 中间层'},
+    {k:'rvc_base_url', t:'text', label:'RVC 后端地址', hint:'装好整合包后填 http://127.0.0.1:7860/'},
+    {k:'svc_base_url', t:'text', label:'SVC 后端地址', hint:'SVC 版默认 7866'},
+    {k:'default_api_type', t:'select', o:['rvc','svc','svcvc'], label:'默认引擎'},
+    {k:'default_model_index', t:'number', label:'默认音色序号', hint:'从 1 开始，对应 /刷新rvc模型 的列表'},
+    {k:'default_key_shift', t:'number', label:'默认升降调（-12~12）', hint:'0 为按自动升降调处理；手填非 0 会覆盖自动升降调'},
+    {k:'enable_auto_key_shift', t:'bool', label:'自动男女声升降调', hint:'推荐开。男歌唱女模型时自动 +12 半音，避免低音发怪'},
+    {k:'native_vocal_vol', t:'number', label:'人声音量（dB）', hint:'-6 ~ +6，0 为自动响度对齐后的标准人声'},
+    {k:'native_inst_vol', t:'number', label:'伴奏音量（dB）', hint:'-6 ~ +6，0 为原样'},
+    {k:'index_rate', t:'text', label:'音色索引率（index_rate）', hint:'小素材模型建议 0.2~0.35，过高易发怪/电音'},
+    {k:'reverb_intensity', t:'number', label:'混响强度（0~10）', hint:'0=干声，推荐 1.5~2.5，过大发糊'},
+    {k:'delay_intensity', t:'number', label:'回声/延迟强度（0~10）', hint:'默认 0（关闭）'},
+    {k:'default_api', t:'select', o:['netease_nodejs','qqmusic','netease'], label:'音源'},
+  ]},
+  { group:'平时不调用 / 插件行为', note:'manual_only 打开后，由大模型判断要不要唱（只拦「别唱」和纯问「你会唱歌吗」）。片段裁剪填 0 就是发整首。', items:[
+    {k:'manual_only', t:'bool', label:'严格按需（平时不调用）', hint:'推荐开。关掉则大模型可能自己主动点歌'},
+    {k:'message_direct_trigger', t:'bool', label:'点歌消息直接触发', hint:'推荐开。群里带《歌名》的点歌由插件直接接管，不再赌大模型会不会调工具'},
+    {k:'clip_seconds', t:'number', label:'发送前裁剪秒数', hint:'0 = 整首；填 20 则只发 20 秒片段'},
+    {k:'clip_start', t:'number', label:'裁剪起点（秒）', hint:'跳过前奏填 15~30；配合上一项使用'},
+    {k:'cache_covers', t:'bool', label:'同歌复用（直接发已有成品）', hint:'不同会话点同一首歌、同音色同升降调时，跳过推理秒发'},
+    {k:'cache_max', t:'number', label:'最多缓存多少首', hint:'按最近使用淘汰；0 = 不限制'},
+    {k:'enable_smart_cover', t:'bool', label:'允许智能一键翻唱工具'},
+    {k:'llm_force_mode', t:'bool', label:'强制走 LLM 工具模式'},
+    {k:'enable_send_file', t:'bool', label:'同时发一份音频文件', hint:'QQ 语音发失败时会自动兜底，不必开'},
+    {k:'enable_llm_success_notify', t:'bool', label:'唱完让大模型说一句', hint:'会消耗少量对话模型 Token'},
+    {k:'enable_config_report', t:'bool', label:'发送本次参数报告', hint:'群里会多一条配置文字'},
+    {k:'enable_progress_bar', t:'bool', label:'显示推理进度'},
+  ]},
+  { group:'仅 AMD 中间层生效', note:'以下参数仅在切换为 full / SoulX-SVCVC 中间层时生效。', items:[
+    {k:'enable_svcvc', t:'bool', label:'启用 SoulX-SVCVC'},
+    {k:'svcvc_base_url', t:'text', label:'SVCVC 地址'},
+    {k:'msst_default_model', t:'text', label:'MSST 分离模型'},
+    {k:'msst_batch_size', t:'number', label:'MSST batch size'},
+    {k:'f0_method', t:'text', label:'f0 提取方法'},
+  ]},
+];
+
+const $ = s => document.querySelector(s);
+let STATE = null;
+
+function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function msg(text, cls='info'){ $('#msg').innerHTML = '<span class="'+cls+'">'+esc(text)+'</span>'; }
+
+function renderStatus(s){
+  const p = s.ports || {}, g = s.gpu, d = s.download || {};
+  const item = (k,v,on,warn=false) =>
+    '<div class="stat"><div class="k">'+k+'</div><div class="v"><span class="dot '+
+    (on === null ? '' : (on ? 'on' : (warn ? 'warn' : 'off')))+'"></span>'+esc(v)+'</div></div>';
+  let h = '';
+  h += item('AstrBot 后台', s.astrbot_login ? '已连接' : '未登录', !!s.astrbot_login);
+  h += item('RVC API :7860', p['7860'] ? '在线' : '未启动', !!p['7860']);
+  h += item('RVC WebUI :7897', p['7897'] ? '在线' : '未启动', !!p['7897'], true);
+  h += item('整合包下载', d.exists ? d.mb + ' MB 已下载' : '未开始', d.exists, true);
+  h += item('显卡 / 显存', g ? g.name.replace('NVIDIA GeForce ','') + ' · ' + (g.total-g.used) + '/' + g.total + ' MB 可用' : '读不到', !!g);
+  const c = s.cache || {}, cl = s.cleanup || {};
+  const last = cl.last;
+  const lastText = last ? (last.error ? '上次出错' : (last.deleted ? '上次删 ' + last.deleted + ' 个 / ' + last.mb + ' MB' : '上次巡检无过期文件')) : '等待首次巡检';
+  h += item((cl.days || 7) + ' 天自动清理', (c.files || 0) + ' 个 / ' + (c.mb || 0) + ' MB · ' + lastText, null);
+  const cc = s.cover_cache || {count:0, mb:0};
+  h += item('同歌复用缓存', cc.count + ' 首 / ' + cc.mb + ' MB', null);
+  $('#status').innerHTML = h;
+}
+
+function renderForm(cfg){
+  let h = '';
+  for (const g of FIELDS){
+    h += '<section class="group"><h2>'+esc(g.group)+'</h2><p class="note">'+esc(g.note)+'</p><div class="grid">';
+    for (const f of g.items){
+      const v = cfg[f.k];
+      if (f.t === 'bool'){
+        h += '<div class="check"><input type="checkbox" data-key="'+f.k+'" data-type="bool" id="f_'+f.k+'"'+(v?' checked':'')+
+             '><span><label for="f_'+f.k+'">'+esc(f.label)+'</label>'+(f.hint?'<small>'+esc(f.hint)+'</small>':'')+'</span></div>';
+      } else if (f.t === 'select'){
+        h += '<div class="row"><label for="f_'+f.k+'">'+esc(f.label)+'</label><select data-key="'+f.k+'" data-type="select" id="f_'+f.k+'">'+
+             f.o.map(o=>'<option value="'+esc(o)+'"'+(String(v)===o?' selected':'')+'>'+esc(o)+'</option>').join('')+
+             '</select>'+(f.hint?'<span class="hint">'+esc(f.hint)+'</span>':'')+'</div>';
+      } else {
+        h += '<div class="row"><label for="f_'+f.k+'">'+esc(f.label)+'</label><input type="'+(f.t==='number'?'number':'text')+
+             '" data-key="'+f.k+'" data-type="'+f.t+'" id="f_'+f.k+'" value="'+esc(v ?? '')+'">'+
+             (f.hint?'<span class="hint">'+esc(f.hint)+'</span>':'')+'</div>';
+      }
+    }
+    h += '</div>';
+    if (g.group === '对接后端' && STATE && STATE.models && STATE.models.length){
+      h += '<div class="models">本机已发现的音色模型：'+STATE.models.map(m=>esc(m.name)).join('、')+'</div>';
+    }
+    h += '</section>';
+  }
+  $('#form').innerHTML = h;
+}
+
+async function load(){
+  try{
+    const r = await fetch('/api/state', {cache:'no-store'});
+    STATE = await r.json();
+    if (!STATE.ok) throw new Error(STATE.error || '读取失败');
+    renderStatus(STATE);
+    renderForm(STATE.config || {});
+    msg('已读取当前配置','info');
+  }catch(e){ msg('读取失败：'+e.message,'err'); }
+}
+
+function collect(){
+  const patch = {};
+  document.querySelectorAll('[data-key]').forEach(el=>{
+    const k = el.dataset.key, t = el.dataset.type;
+    if (t === 'bool') patch[k] = el.checked;
+    else if (t === 'number') patch[k] = el.value === '' ? 0 : Number(el.value);
+    else patch[k] = el.value;
+  });
+  return patch;
+}
+
+async function save(){
+  const btn = $('#save'); btn.disabled = true; msg('保存中…');
+  try{
+    let r = await fetch('/api/save', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({config:collect()})});
+    let j = await r.json();
+    if (!j.ok) throw new Error(j.error || '保存失败');
+    let note = '已保存（'+(j.via === 'astrbot' ? '经后台写入，内存与文件同步' : '后台不可用，直接写入文件')+'）';
+    if ($('#autoReload').checked){
+      msg(note + '，正在重载插件…');
+      r = await fetch('/api/reload', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+      j = await r.json();
+      note += j.ok ? '，插件已重载，改动生效' : '，但重载失败：'+(j.error || '未知');
+    }
+    msg(note, 'ok');
+    await load();
+    msg(note, 'ok');
+  }catch(e){ msg('保存失败：'+e.message, 'err'); }
+  finally{ btn.disabled = false; }
+}
+
+async function reload(){
+  msg('重载插件中…');
+  try{
+    const r = await fetch('/api/reload', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const j = await r.json();
+    msg(j.ok ? '插件已重载' : '重载失败：'+(j.error || '未知'), j.ok ? 'ok' : 'err');
+    await load();
+  }catch(e){ msg('重载失败：'+e.message,'err'); }
+}
+
+async function cleanupNow(){
+  const btn = $('#cleanup'); btn.disabled = true; msg('清理中…');
+  try{
+    const r = await fetch('/api/cleanup', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({days:STATE?.cleanup?.days || 7})});
+    const j = await r.json();
+    if(!j.ok) throw new Error(j.error || '清理失败');
+    await load();
+    msg('已删除 ' + j.result.deleted + ' 个过期语音 / ' + j.result.mb + ' MB，剩余 ' + j.cache.files + ' 个文件', 'ok');
+  }catch(e){ msg('清理失败：' + e.message, 'err'); }
+  finally{ btn.disabled = false; }
+}
+
+$('#save').onclick = save;
+$('#reload').onclick = reload;
+$('#refresh').onclick = load;
+$('#cleanup').onclick = cleanupNow;
+load();
+setInterval(()=>{ fetch('/api/state',{cache:'no-store'}).then(r=>r.json()).then(s=>{ if(s.ok) renderStatus(s); }).catch(()=>{}); }, 15000);
+</script>
+</body>
+</html>
