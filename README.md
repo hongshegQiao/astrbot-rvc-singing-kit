@@ -56,13 +56,18 @@ flowchart LR
 
 ---
 
-## 🤖 方式一：用 AI 自动部署（强烈推荐新手）
+## 🤖 方式一：用 AI 自动部署（强烈推荐新手，免填路径）
 
-如果你正在使用支持本地文件读写和终端命令的 AI 编程助手（例如 **Antigravity、Claude Code、Cursor、Codex CLI、Trae** 等），只需要：
+如果你正在使用支持读写本地文件和运行终端的 AI 编程助手（例如 **Antigravity、Claude Code、Cursor、Codex CLI、Trae** 等），**直接整段复制下面这段话发给 AI 即可**（不用自己改路径）：
 
-1. 提前准备好已经能正常聊天的 **AstrBot**，以及下载解压好的 **RVC WebUI 整合包** 和 **RVCSVC-API 整合包**（NVIDIA 显卡建议 6~8 GB 及以上显存）。
-2. 打开 [AI_DEPLOY_GUIDE.md](./AI_DEPLOY_GUIDE.md)，复制里面现成的「一键部署提示词」，把你电脑上的文件夹路径填进去发给 AI。
-3. AI 会自动按 [SKILL.md](./SKILL.md) 的步骤帮你完成：备份旧配置 → 安装插件与依赖 → 应用后端补丁 → 生成 `config.env` → 拉起服务并验收端口。
+```text
+请帮我在当前 Windows 电脑上自动部署这个 AstrBot AI 翻唱完整整合包：
+https://github.com/hongshegQiao/astrbot-rvc-singing-kit
+
+请先克隆或读取仓库里的 README.md 和 SKILL.md，严格按 SKILL.md 执行：先做显卡显存体检并自动全盘探测我的 AstrBot、RVC WebUI、RVCSVC-API 目录与已有音色模型；修改前先备份，不动 QQ 登录与聊天记忆，不暴露任何密钥 Cookie；环境齐全则自动装完并验收 6185 / 7897 / 7860 / 8770 端口，若缺基础整合包请明确告诉我缺什么、放哪里，等我放好你再继续。
+```
+
+更多进阶提示词（更换音色、调优音质、一键排错）见 [AI_DEPLOY_GUIDE.md](./AI_DEPLOY_GUIDE.md)，完整自动化步骤见 [SKILL.md](./SKILL.md)。
 
 ---
 
